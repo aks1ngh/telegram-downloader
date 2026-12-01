@@ -536,11 +536,35 @@ async def iter_history(client, entity, args):
             await asyncio.sleep(wait)
 
 
+def group_dir(msg, args) -> str:
+    """Sub-folder for one message, according to --group-by."""
+    mode = (getattr(args, "group_by", "none") or "none").lower()
+    if mode == "none":
+        return ""
+    if mode == "run":
+        when = datetime.now(timezone.utc)
+    else:
+        when = getattr(msg, "date", None) or datetime.now(timezone.utc)
+    if mode in ("day", "run"):
+        return when.strftime("%Y-%m-%d")
+    if mode == "month":
+        return when.strftime("%Y-%m")
+    if mode == "year":
+        return when.strftime("%Y")
+    return ""
+
+
+def target_path(msg, info: dict, out_dir: Path, args) -> Path:
+    sub = group_dir(msg, args)
+    return (out_dir / sub / build_name(msg, info)) if sub else (out_dir / build_name(msg, info))
+
+
 async def download_one(client, msg, info: dict, out_dir: Path, args) -> tuple[Path, bool]:
     """Download one message; returns (path, skipped)."""
     from telethon import errors
 
-    path = out_dir / build_name(msg, info)
+    path = target_path(msg, info, out_dir, args)
+    path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and path.stat().st_size > 0 and not args.recheck:
         return path, True
 
@@ -612,6 +636,12 @@ async def run(args) -> int:
             except Exception:
                 pass
 
+    if args.incremental and done_ids:
+        newest = max(done_ids)
+        if newest > (args.min_id or 0):
+            args.min_id = newest
+            print(f"incremental: only messages newer than #{newest}")
+
     client = await make_client(args, int(api_id), api_hash)
     stats = {"seen": 0, "found": 0, "saved": 0, "skipped": 0, "failed": 0, "bytes": 0}
     rows: list[dict] = []
@@ -660,9 +690,10 @@ async def run(args) -> int:
                 if args.dry_run:
                     dur = info.get("duration") or 0
                     size = (info.get("size") or 0) / 1048576
+                    rel = target_path(msg, info, out_dir, args).relative_to(out_dir).as_posix()
                     print(
                         f"   {msg.date:%Y-%m-%d %H:%M}  #{msg.id:<7} {info['kind']:<5} "
-                        f"{dur:>4}s {size:6.2f} MB  {build_name(msg, info)}"
+                        f"{dur:>4}s {size:6.2f} MB  {rel}"
                     )
                     continue
 
@@ -691,6 +722,7 @@ async def run(args) -> int:
                 size = path.stat().st_size
                 stats["saved"] += 1
                 stats["bytes"] += size
+                rel = path.relative_to(out_dir).as_posix()
                 row = {
                     "id": msg.id,
                     "date": msg.date.isoformat() if msg.date else None,
@@ -700,11 +732,12 @@ async def run(args) -> int:
                     "performer": info.get("performer"),
                     "bytes": size,
                     "file": path.name,
+                    "path": rel,
                 }
                 rows.append(row)
                 with manifest.open("a", encoding="utf-8") as fh:
                     fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-                print(f"   saved #{msg.id} [{info['kind']}] -> {path.name}")
+                print(f"   saved #{msg.id} [{info['kind']}] -> {rel}")
 
                 if args.delay:
                     await asyncio.sleep(args.delay)
@@ -727,18 +760,71 @@ async def run(args) -> int:
     return 0
 
 
-def write_index(path: Path, manifest: Path) -> None:
+def read_manifest(manifest: Path) -> list[dict]:
     rows = []
+    if not manifest.exists():
+        return rows
     for line in manifest.read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             rows.append(json.loads(line))
         except Exception:
             pass
+    return rows
+
+
+def regroup(out_dir: Path, args) -> int:
+    """Move files already in the manifest into dated sub-folders (no network)."""
+    manifest = out_dir / "manifest.jsonl"
+    rows = read_manifest(manifest)
+    if not rows:
+        print("nothing to regroup: manifest.jsonl is empty or missing")
+        return 0
+    if args.group_by == "run":
+        print("--regroup needs --group-by day|month|year (not 'run')")
+        return 2
+
+    moved = 0
+    for row in rows:
+        rel = row.get("path") or row.get("file") or ""
+        if not rel:
+            continue
+        src = out_dir / rel
+        if not src.exists():
+            continue
+        try:
+            when = datetime.fromisoformat(row["date"]) if row.get("date") else None
+        except ValueError:
+            when = None
+        if when is None:
+            continue
+        bucket = group_dir(SimpleNamespace(date=when), args)
+        dst = out_dir / bucket / src.name
+        if src.parent == dst.parent:
+            continue
+        if dst.exists() and dst.stat().st_size == src.stat().st_size:
+            src.unlink()  # same file already moved by an earlier pass
+            moved += 1
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            src.replace(dst)
+            moved += 1
+        row["path"] = f"{bucket}/{src.name}"
+
+    with manifest.open("w", encoding="utf-8") as fh:
+        for row in rows:
+            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+    write_index(out_dir / "index.csv", manifest)
+    print(f"regrouped {moved} file(s) into date folders under {out_dir}")
+    return 0
+
+
+def write_index(path: Path, manifest: Path) -> None:
+    rows = read_manifest(manifest)
     rows.sort(key=lambda r: (r.get("date") or "", r.get("id") or 0))
     with path.open("w", encoding="utf-8-sig", newline="") as fh:
         w = csv.DictWriter(
             fh,
-            fieldnames=["id", "date", "kind", "duration_s", "title", "performer", "bytes", "file"],
+            fieldnames=["id", "date", "kind", "duration_s", "title", "performer", "bytes", "path", "file"],
             extrasaction="ignore",
         )
         w.writeheader()
@@ -773,6 +859,23 @@ def parse_args(argv=None):
     p.add_argument("--wait-time", type=float, default=0.0, help="seconds between history requests")
     p.add_argument("--dry-run", action="store_true", help="list matches, download nothing")
     p.add_argument("--recheck", action="store_true", help="re-download files already on disk")
+    p.add_argument(
+        "--group-by",
+        choices=("none", "day", "month", "year", "run"),
+        default="none",
+        help="put files into dated sub-folders: day 2026-11-23, month 2026-11, "
+             "year 2026, run = the date this command was started (default: none)",
+    )
+    p.add_argument(
+        "--incremental",
+        action="store_true",
+        help="only fetch messages newer than the newest id already in manifest.jsonl",
+    )
+    p.add_argument(
+        "--regroup",
+        action="store_true",
+        help="move files that are already downloaded into --group-by folders (no network)",
+    )
     p.add_argument("--phone", default=None, help="phone number in +countrycode form")
     p.add_argument("--password", default=None, help="2FA password (omit to be prompted)")
     p.add_argument("--api-id", default=None, help="override TG_API_ID / config.json")
@@ -876,6 +979,11 @@ def main(argv=None) -> int:
     args = parse_args(argv)
     if args.self_test:
         return self_test()
+    if args.regroup:
+        if args.group_by == "none":
+            print("--regroup needs --group-by day|month|year", file=sys.stderr)
+            return 2
+        return regroup(Path(args.output).expanduser(), args)
     if not (args.chats or args.find or args.list_chats is not None):
         parse_args(["--help"])
         return 2

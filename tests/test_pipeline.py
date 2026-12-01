@@ -137,9 +137,11 @@ def run_with(client, argv, patch_resolve=True):
 
 def reset(tmp: Path) -> None:
     if tmp.exists():
-        for p in tmp.rglob("*"):
+        for p in sorted(tmp.rglob("*"), reverse=True):
             if p.is_file():
                 p.unlink()
+            elif p.is_dir():
+                p.rmdir()
     tmp.mkdir(parents=True, exist_ok=True)
 
 
@@ -175,6 +177,47 @@ def test_types_any(tmp: Path):
     names = [p.name for p in tmp.iterdir() if p.suffix == ".zip"]
     assert names, "zip should be exported with --types any"
     return names
+
+
+def test_group_by_day(tmp: Path):
+    reset(tmp)
+    client = FakeClient(build_messages())
+    rc = run_with(client, ["@fake", "-o", str(tmp), "--group-by", "day"])
+    assert rc == 0
+    buckets = [p.name for p in tmp.iterdir() if p.is_dir()]
+    assert buckets == ["2024-11-02"], buckets
+    inside = sorted(p.name for p in (tmp / "2024-11-02").iterdir())
+    assert len(inside) == 5, inside
+    rows = [json.loads(x) for x in (tmp / "manifest.jsonl").read_text().splitlines()]
+    assert all(r["path"].startswith("2024-11-02/") for r in rows), rows[0]
+    return buckets, inside
+
+
+def test_incremental(tmp: Path):
+    reset(tmp)
+    client = FakeClient(build_messages())
+    run_with(client, ["@fake", "-o", str(tmp)])
+    downloaded = client.downloads
+    rc = run_with(client, ["@fake", "-o", str(tmp), "--incremental"])
+    assert rc == 0
+    assert client.downloads == downloaded, client.downloads
+
+
+def test_regroup(tmp: Path):
+    reset(tmp)
+    client = FakeClient(build_messages())
+    run_with(client, ["@fake", "-o", str(tmp)])          # flat layout first
+    flat = [p for p in tmp.iterdir() if p.is_file() and p.suffix in {".ogg", ".mp3", ".pdf", ".jpg"}]
+    assert flat, "expected flat files before regrouping"
+
+    rc = app.main(["-o", str(tmp), "--regroup", "--group-by", "day"])
+    assert rc == 0, rc
+    bucket = tmp / "2024-11-02"
+    assert bucket.is_dir(), list(tmp.iterdir())
+    assert len(list(bucket.iterdir())) == len(flat), list(bucket.iterdir())
+    rows = [json.loads(x) for x in (tmp / "manifest.jsonl").read_text().splitlines()]
+    assert all(r["path"].startswith("2024-11-02/") for r in rows), rows[0]
+    return bucket
 
 
 def test_list_chats():
@@ -230,6 +273,9 @@ def main() -> int:
     tmp = Path("tests/_out")
     files = test_audio_photo_pdf(tmp)
     zips = test_types_any(tmp)
+    buckets, _ = test_group_by_day(tmp)
+    test_incremental(tmp)
+    test_regroup(tmp)
     test_list_chats()
     test_resolution()
     test_unknown_id_message()
@@ -237,7 +283,8 @@ def main() -> int:
     test_bad_types()
     app.make_client, app.resolve_entity = ORIG_MAKE, ORIG_RESOLVE
 
-    print("pipeline test ok: audio + photo + pdf, --types any, resume, resolution, validation")
+    print("pipeline test ok: audio + photo + pdf, --types any, --group-by, --incremental,")
+    print("                   resume, resolution, connection retry, --types validation")
     for f in files:
         print("  ", f)
     print("  (types=any)", zips[0])

@@ -178,6 +178,9 @@ python telegram_downloader.py [-o DIR] [--types LIST] [--limit N] [--min-id N] [
 | `--delay S` | Pause between files. Raise it if you see flood waits. |
 | `--dry-run` | Print matches, download nothing. |
 | `--recheck` | Re-download files already on disk. |
+| `--incremental` | Only fetch messages newer than the newest id in `manifest.jsonl`. |
+| `--group-by` | Dated sub-folders: `day` → `2026-11-23/`, `month` → `2026-11/`, `year` → `2026/`, `run` → the date you started the command. |
+| `--regroup` | Move files that are already downloaded into `--group-by` folders. No network. |
 | `--list-chats [FILTER]` | Print every chat with id, title, and last message date. |
 | `--find TITLE` | Pick the chat whose title contains this text. |
 | `--phone` | Phone number for login, e.g. `+919876543210`. |
@@ -185,15 +188,58 @@ python telegram_downloader.py [-o DIR] [--types LIST] [--limit N] [--min-id N] [
 | `--session-file` | Where the login is cached (default `telegram_downloader.session`). |
 | `--self-test` | Run offline checks and exit. |
 
+## Only fetch what is new
+
+Re-running with the same `-o` folder already skips everything recorded in
+`manifest.jsonl`. Add `--incremental` to also stop scanning at the newest message
+you already have, which turns a full history walk into one quick request:
+
+```bash
+# first time: everything
+python telegram_downloader.py --find "Family archive" --types any -o "D:\archive"
+
+# later: only new messages, sorted into a folder per day
+python telegram_downloader.py --find "Family archive" --types any -o "D:\archive" --incremental --group-by day
+```
+
+With `--group-by day` the archive organises itself by the date of each message:
+
+```
+D:\archive\
+  2026-10-01\   ...
+  2026-11-23\   2026-11-23_084501_38102_voice.ogg
+  2026-12-01\   2026-12-01_110233_38344_photo.jpg
+  index.csv
+  manifest.jsonl
+```
+
+Use `--group-by month` or `--group-by year` for coarser buckets, or
+`--group-by run` to put each sync in a folder named after the day it ran.
+
+### Tidying an archive that is already flat
+
+If you exported before `--group-by` existed, the old files sit loose in the
+output folder. Move them into date folders in place — no re-download, no network:
+
+```bash
+python telegram_downloader.py -o "D:\archive" --regroup --group-by day
+```
+
+It walks `manifest.jsonl`, moves each file into `<date>/`, and rewrites the
+manifest and `index.csv` to match.
+
 ## Output
 
 ```
 downloads/
   <YYYY-MM-DD_HHMMSS>_<message_id>_<label>.<ext>
-  manifest.jsonl   one JSON object per saved file
+  manifest.jsonl   one JSON object per saved file (includes the relative path)
   index.csv        the same rows, sorted by date, Excel-friendly
   failed.jsonl     only created if something failed; re-run to retry
 ```
+
+With `--group-by`, files land in dated sub-folders and the `path` column of
+`index.csv` keeps the full relative location.
 
 Filenames encode the date, the message id, and a label — `voice`, `photo`, the
 document's original name, or `Performer - Title` for music.
